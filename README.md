@@ -1,0 +1,296 @@
+# @lifedaily/ai-gateway
+
+TypeScript SDK for the LifeDaily AI Gateway: models, chat (tools, JSON output, web search), deep
+agents (threads, tools, images), images, embeddings, transcription and speech, voice calls, the
+knowledge base (RAG), stored files and usage reports. Zero dependencies; runs on Node 20+,
+Deno, Bun, Supabase Edge Functions, Cloudflare Workers and Vercel.
+
+**Server-side only.** The API key is a secret. Use the SDK in your server (an API route, an Edge
+Function, a worker) and send your own UI only the results. In a browser the client throws
+unless you pass `dangerouslyAllowBrowser: true` (local experiments with a throwaway key only).
+
+## Install
+
+From GitHub (pnpm builds it on install):
+
+```jsonc
+// package.json of the server package (e.g. lcs/worker)
+"dependencies": { "@lifedaily/ai-gateway": "github:kioas332/lifedaily-ai-gateway-sdk#main" }
+```
+
+For work on the SDK itself, point at a checkout instead (`file:../../ai-gateway/sdk/typescript`)
+and run `pnpm install && pnpm build` there after changes.
+
+### Supabase Edge Functions (Deno): vendor a pinned copy
+
+A sibling `file:` path doesn't exist in CI, so Edge Functions commit a copy instead:
+
+```bash
+cd ai-gateway/sdk/typescript
+pnpm vendor ../../../life-os/supabase/functions/_shared/ai-gateway
+```
+
+It builds, then copies `*.js`, `*.d.ts` and a `VERSION` file (package version and date) into the
+directory, replacing an earlier copy. Commit them; re-run after SDK upgrades.
+
+```ts
+// supabase/functions/assistant/index.ts
+import { AIGateway } from "../_shared/ai-gateway/index.js";
+const gateway = new AIGateway({ baseUrl: Deno.env.get("AI_GATEWAY_URL")!, apiKey: Deno.env.get("AI_GATEWAY_API_KEY")! });
+```
+
+The build has explicit `.js` imports and no Node-only imports, so Deno resolves it as is.
+
+## Set up
+
+```ts
+import { AIGateway } from "@lifedaily/ai-gateway";
+
+export const gateway = new AIGateway({
+  baseUrl: process.env.AI_GATEWAY_URL!,      // http://localhost:8000 in development
+  apiKey: process.env.AI_GATEWAY_API_KEY!,   // your app's key (lifeos or lcs)
+});
+```
+
+When a person is signed in with Life Daily, act as them: their threads become private to them
+and knowledge searches run as them (the gateway takes the user from the token).
+
+```ts
+const asPerson = gateway.asUser(lifeDailyAccessToken);
+```
+
+## Agents
+
+```ts
+// Run to the end
+const run = await gateway.agents.invoke("general", { input: "Plan my week", org_id: "org_42" });
+run.output;     // the reply
+run.thread_id;  // pass it back to continue the conversation
+
+// Stream (text, tool calls, plan updates, generated images)
+for await (const event of gateway.agents.stream("general", { input: "Draw a fox", thread_id })) {
+  if (event.type === "delta") write(event.content);
+  if (event.type === "image") show(event.url);   // signed link, expires in 1 hour
+}
+
+// Or collect a stream
+import { collect } from "@lifedaily/ai-gateway";
+const result = await collect(gateway.agents.stream("general", { input: "Hi" }), onEvent);
+result.text; result.images; result.thread_id; result.usage;
+```
+
+Event types: `delta`, `reasoning`, `tool` (call/result), `todos`, `image`, then `done` or
+`error`. `collect()` throws `AIGatewayStreamError` on `error`.
+
+### Files
+
+```ts
+import { filePart } from "@lifedaily/ai-gateway";
+
+await gateway.agents.invoke("general", {
+  input: [{ role: "user", content: [{ type: "text", text: "Summarise this" }, await filePart(pdfBlob)] }],
+});
+```
+
+Images, PDFs, audio and text files, up to 10 MB each. The gateway keeps them in Supabase
+Storage; image events carry a `path`, and `gateway.fileUrl(path)` returns a fresh link.
+
+Per-run `instructions` (a persona, a tone, this screen's rules) are added to the agent's own;
+they aren't stored in the thread, so send them on every run. `tags` label the run in usage
+reports.
+
+### Threads
+
+```ts
+const thread = await gateway.asUser(token).agents.thread("general", threadId);
+thread.messages;   // [{ role, content, tool_calls, images: [{ url, path }], files }]
+await gateway.asUser(token).agents.deleteThread("general", threadId);   // 204
+```
+
+Both honour the Life Daily token like runs: a person reaches only their own threads.
+
+## Chat (no agent)
+
+```ts
+const reply = await gateway.chat({ messages: [{ role: "user", content: "Hello" }] });
+const streamed = await collect(gateway.chatStream({ messages }));
+```
+
+`model` is any OpenRouter id (default `google/gemini-3.8-flash`); `gateway.models()` lists them
+with their capabilities. Replies are capped at 8,192 output tokens unless you pass `max_tokens`. Gemini thinks before it
+answers and that counts too: keep `max_tokens` at a few hundred or more, or replies come back empty.
+
+Options: `web_search: true` grounds the answer in a live web search (costs extra);
+`org_id`, `user_id` and `tags` attribute the call in usage reports (with a Life Daily token the
+person's own id is recorded). `usage.cost` is what the call cost in USD, when known.
+
+### JSON output
+
+```ts
+type Sorted = { bucket: "today" | "later" | "someday"; reason: string };
+
+const { data } = await gateway.chatJson<Sorted>({
+  messages: [{ role: "user", content: `Sort this inbox item: ${item.text}` }],
+  name: "inbox_sort",
+  schema: {
+    type: "object",
+    properties: { bucket: { enum: ["today", "later", "someday"] }, reason: { type: "string" } },
+    required: ["bucket", "reason"],
+    additionalProperties: false,
+  },
+  tags: ["inbox-sort"],
+});
+```
+
+`chatJson` sends `response_format: { type: "json_schema", ... }` and returns the parsed `data`;
+it throws `AIGatewayError` if no JSON came back (e.g. `max_tokens` too low). For any JSON object
+without a schema, call `chat` with `response_format: { type: "json_object" }` and read `data`.
+
+### Tools (your app runs them)
+
+The gateway never runs chat tools: the reply carries `tool_calls`, your app runs them and sends
+results back as `tool` messages. `runTools` does the loop; a tool without a handler stops it so
+a person can approve it first:
+
+```ts
+import { toolResult } from "@lifedaily/ai-gateway";
+
+const tools = [
+  { name: "find_tasks", description: "Search the user's tasks", parameters: { type: "object", properties: { q: { type: "string" } }, required: ["q"] } },
+  { name: "create_task", description: "Create a task", parameters: { type: "object", properties: { title: { type: "string" }, due: { type: "string" } }, required: ["title"] } },
+];
+
+const handlers = { find_tasks: ({ q }) => db.tasks.search(String(q)) };   // no create_task: needs approval
+
+let run = await gateway.runTools({
+  messages: [{ role: "user", content: "Add a dentist task for Friday" }],
+  tools,
+  handlers,
+  maxSteps: 5,
+});
+
+if (run.stop_reason === "approval") {
+  // Show run.pending_tool_calls to the person; on "yes" run them and continue.
+  const results = await Promise.all(
+    run.pending_tool_calls.map(async (call) => toolResult(call, await db.tasks.create(call.arguments))),
+  );
+  run = await gateway.runTools({ messages: [...run.messages, ...results], tools, handlers });
+}
+run.response.message.content;   // the final answer
+```
+
+Handler return values are sent as JSON (strings as they are); a handler that throws sends
+`{"error": message}`. `stop_reason` is `done`, `approval` or `max_steps`; `steps` lists each
+call and the tools it ran. `tool_choice` is `auto`, `none`, `required` or a tool name.
+
+## Images
+
+```ts
+const { images } = await gateway.images.generate({
+  prompt: "The same room at golden hour, wider",
+  images: [await filePart(referencePng, "image/png")],   // optional references to edit or build on
+  aspect_ratio: "16:9",                                  // 1:1 2:3 3:2 3:4 4:3 4:5 5:4 9:16 16:9 21:9
+  n: 1,
+  user_id: member.id, tags: ["cover"],
+});
+images[0].url;    // signed link (expires); images[0].path -> gateway.fileUrl(path)
+```
+
+## Embeddings
+
+```ts
+const { embeddings, dimensions } = await gateway.embeddings.create({ input: ["first text", "second"] });
+```
+
+Up to 256 texts per call, vectors in input order.
+
+## Audio
+
+```ts
+const { text } = await gateway.audio.transcribe({
+  file: await filePart(audioBlob, "audio/mpeg", "memo.mp3"),
+  language: "en",                  // optional hint
+  prompt: "Names: Kio, LifeOS",    // optional spelling help
+  timestamps: true,                // speakers + [mm:ss] per paragraph
+});
+
+const speech = await gateway.audio.speech({ text: "Your week is planned." });   // voice, model, language optional
+speech.url; speech.duration_seconds;   // stored audio file (signed link + path)
+```
+
+## Usage
+
+```ts
+const report = await gateway.usage.report({ since: new Date(Date.now() - 7 * 864e5), group_by: "user" });
+report.rows;               // [{ key, requests, errors, input_tokens, output_tokens, cost }]
+report.spent_today_usd;    // against report.daily_budget_usd
+```
+
+`group_by`: `day`, `user`, `org`, `model`, `kind`, `tag`. Admin clients may pass `client`.
+
+## Life Daily Account
+
+Only for Life Daily ID's account pages (the `life-daily-id` key; any other key gets 403), always
+as the signed-in person:
+
+```ts
+const person = gateway.asUser(accessToken);
+await person.account.history();        // { conversations: 3 } across every app
+await person.account.deleteHistory();  // { conversations: 3 } deleted, with their files
+await person.account.deleteData();     // { deleted: true }: before deleting the account
+```
+
+## Knowledge base
+
+Documents belong to your app, and optionally to one organization and one user. A search as
+an organization and user sees the app-wide documents, that organization's and that user's.
+
+```ts
+const doc = await gateway.knowledge.add({ file, org_id: "org_42" });          // or { text, title }
+await gateway.knowledge.get(doc.id);                                          // status: pending → ready
+const hits = await gateway.knowledge.search({ query: "refund policy", org_id: "org_42", user_id: "u_7" });
+await gateway.knowledge.replace(doc.id, newFile);
+await gateway.knowledge.delete(doc.id);
+```
+
+Agents search it themselves (`search_knowledge`) when you pass `org_id` / `user_id` on a run.
+
+## Voice
+
+```ts
+const call = await gateway.voice.session({
+  agent: "general",
+  thread_id,
+  org_id,
+  instructions: "You are Lia, the Life OS coach. Keep answers short.", // optional, max 8000 chars
+  tags: ["life-os:voice"],
+});
+// Give call.url and call.token to the browser and join with LiveKit's client SDK.
+```
+
+As on agent runs, `instructions` apply to every model call of the call and are not stored in the
+thread, and the call's usage is reported under its `user_id`, `org_id` and `tags`. Calls end on
+their own after 10 minutes.
+
+## Errors and retries
+
+Every failure throws `AIGatewayError` with `status` (0 = unreachable), `body`, `isAuthError`,
+`isRetryable`, `isBudgetExceeded` and `retryAfter` (seconds). Reads, deletes, knowledge searches,
+embeddings, usage reports and voice tokens are retried (2 times by default, `maxRetries`); agent
+runs, chats, images, audio and uploads never are, so nothing runs (or bills) twice.
+
+A 429 with `isBudgetExceeded` means your app spent its daily AI budget; it lasts until midnight
+UTC and is never retried. Show a "back tomorrow" state. Other 429s are ordinary rate limits.
+`timeoutMs` (default 120 s) applies per attempt; for streams only until the response starts.
+Every call also takes `{ signal }` to cancel it.
+
+## Develop
+
+```bash
+pnpm build      # dist/
+pnpm test       # unit tests (no network)
+pnpm vendor <dir>   # build + copy a pinned copy (Edge Functions)
+AI_GATEWAY_URL=http://localhost:8000 AI_GATEWAY_API_KEY=... pnpm smoke   # live, a few cents
+```
+
+Types mirror `ai_gateway/schemas.py`; change both together and note it in `CHANGELOG.md`.
