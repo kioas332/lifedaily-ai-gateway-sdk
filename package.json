@@ -24,7 +24,6 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "pnpm build && node --test test/*.test.mjs",
     "smoke": "pnpm build && node examples/smoke.mjs",
-    "prepare": "tsc -p tsconfig.json",
     "vendor": "node scripts/vendor.mjs"
   },
   "license": "UNLICENSED",
@@ -37,5 +36,6 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/kioas332/lifedaily-ai-gateway-sdk.git"
-  }
+  },
+  "packageManager": "pnpm@12.11.2"
 }
