@@ -13,7 +13,7 @@ unless you pass `dangerouslyAllowBrowser: true` (local experiments with a throwa
 
 ## Install
 
-From GitHub (pnpm builds it on install):
+From GitHub (the tag ships the built `dist/`, so no build step runs):
 
 ```jsonc
 // package.json of the server package (e.g. lcs/worker)
