@@ -7,6 +7,7 @@
  * Server-side only: the API key is a secret. See README.md.
  */
 export { AIGateway, SDK_VERSION, toolResult, } from "./client.js";
-export { AIGatewayError, AIGatewayStreamError } from "./errors.js";
+export { AIGatewayError, AIGatewayJobError, AIGatewayStreamError, } from "./errors.js";
 export { collect, filePart, toBase64 } from "./files.js";
+export { signWebhook, verifyWebhook, WEBHOOK_SIGNATURE_HEADER } from "./webhooks.js";
 //# sourceMappingURL=index.js.map

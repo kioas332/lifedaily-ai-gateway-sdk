@@ -39,8 +39,16 @@ export interface Usage {
     input_tokens: number;
     output_tokens: number;
     total_tokens: number;
-    /** What OpenRouter charged, in US dollars, when it reports it. */
+    /**
+     * What the call cost, in US dollars: what OpenRouter charged, including what your own
+     * provider key paid upstream. Null when unknown.
+     */
     cost?: number | null;
+    /**
+     * True when some of `cost` is the gateway's estimate from published prices, because
+     * OpenRouter couldn't report it (a video run on your own provider key).
+     */
+    cost_estimated?: boolean;
 }
 /**
  * Who a call is for, recorded with its usage (`usage.report()`). With a Life Daily token the
@@ -504,6 +512,8 @@ export interface UsageRow {
     output_tokens: number;
     /** US dollars. */
     cost: number;
+    /** The part of `cost` the gateway estimated (see `Usage.cost_estimated`). */
+    estimated_cost?: number;
 }
 export interface UsageReport {
     client: string;

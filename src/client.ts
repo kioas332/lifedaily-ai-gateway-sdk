@@ -1,4 +1,4 @@
-import { AIGatewayError, toError } from "./errors.js";
+import { AIGatewayError, AIGatewayJobError, toError } from "./errors.js";
 import { parseSse } from "./sse.js";
 import type {
   AccountDataDeleted,
@@ -7,6 +7,43 @@ import type {
   AgentInfo,
   AgentRunRequest,
   AgentRunResponse,
+  AudioAnalysis,
+  AudioAnalyzeRequest,
+  AudioTransformRequest,
+  AudioTransformResponse,
+  Call as PhoneCall,
+  CallCreated,
+  CallRequest,
+  CrawlInput,
+  CrawlResult,
+  ImageBackgroundRequest,
+  ImageProcessResponse,
+  ImageUpscaleRequest,
+  InboundRoute,
+  InboundRouteRequest,
+  Job,
+  JobCreate,
+  JobKind,
+  JobKindList,
+  JobList,
+  JobListQuery,
+  JobOptions,
+  JobResultOf,
+  MusicRequest,
+  MusicResponse,
+  Schedule,
+  ScheduleCreate,
+  ScheduleList,
+  ScheduleUpdate,
+  StemsInput,
+  StemsResult,
+  VideoModelsResponse,
+  VideoRequest,
+  VideoResult,
+  WebFetchRequest,
+  WebPage,
+  WebSearchRequest,
+  WebSearchResponse,
   ChatRequest,
   ChatResponse,
   DocumentList,
@@ -39,7 +76,7 @@ import type {
   VoiceSessionRequest,
 } from "./types.js";
 
-export const SDK_VERSION = "0.3.1";
+export const SDK_VERSION = "0.4.1";
 
 /** `chatJson()` input: a chat request plus the JSON Schema the reply must match. */
 export type ChatJsonRequest = Omit<ChatRequest, "response_format"> & {
@@ -124,6 +161,48 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/** How `jobs.wait()`, `calls.wait()` and the generate helpers poll. */
+export interface WaitOptions {
+  /** First wait between polls in ms; it grows 1.5x per poll up to `maxIntervalMs`. Default 2000. */
+  intervalMs?: number;
+  /** Default 10000. */
+  maxIntervalMs?: number;
+  /**
+   * Give up after this many ms (default 900000, 15 minutes) with `AIGatewayJobError` reason
+   * "timeout". The job keeps running: wait again or cancel it. In an Edge Function, keep it
+   * under the function's wall-clock limit, or use a webhook instead.
+   */
+  timeoutMs?: number;
+  /** Stops waiting (the job keeps running). */
+  signal?: AbortSignal;
+  /** Called with each polled state, e.g. to show `progress` and `progress_message`. */
+  onProgress?: (job: Job) => void;
+  /**
+   * Default true: a failed or cancelled job throws `AIGatewayJobError`. False: it is returned
+   * like a succeeded one, so check `status` yourself.
+   */
+  throwOnFailure?: boolean;
+}
+
+export interface CallOptions extends RequestOptions {
+  /**
+   * Sent as `Idempotency-Key`: a retried request returns the first call instead of ringing the
+   * person twice. With a key the SDK also retries the request on network errors and 5xx.
+   */
+  idempotencyKey?: string;
+}
+
+/** `/v1/models` as a call (`gateway.models()`) and as `gateway.models.list()`. */
+export interface ModelsApi {
+  (opts?: RequestOptions): Promise<ModelsResponse>;
+  /** Default model, image model, allow-list, aliases and the catalog with each model's capabilities. */
+  list(opts?: RequestOptions): Promise<ModelsResponse>;
+}
+
+const TERMINAL_JOB = new Set(["succeeded", "failed", "cancelled"]);
+const LIVE_CALL = new Set(["queued", "dialing", "in_progress"]);
+const JOB_OPTION_KEYS = ["org_id", "user_id", "tags", "webhook_url", "run_at", "idempotency_key"] as const;
+
 interface Call {
   method: string;
   path: string;
@@ -132,14 +211,17 @@ interface Call {
   /** Safe to send again if it fails (no side effect that a retry would repeat). */
   retry?: boolean;
   accept?: string;
+  headers?: Record<string, string>;
 }
 
 const enc = encodeURIComponent;
 
 /**
  * Client for the LifeDaily AI Gateway: models, chat (tools, JSON output, web search), deep
- * agents (with threads, tools and images), images, embeddings, audio, voice calls, the
- * knowledge base, stored files and usage reports.
+ * agents (with threads, tools and images), images (generation, upscale, background removal),
+ * embeddings, audio (speech, transcription, analysis, transforms, stems), video, music, web
+ * fetch/search/crawl, voice and phone calls, background jobs and schedules, the knowledge
+ * base, stored files and usage reports.
  *
  * Zero dependencies (global fetch): Node 20+, Deno, Bun, Supabase Edge Functions, Cloudflare
  * Workers, Vercel. Server-side only: the API key is a secret.
@@ -181,10 +263,18 @@ export class AIGateway {
     return this.json({ method: "GET", path: "/health", opts, retry: true });
   }
 
-  /** Default model, image model, allow-list and the catalog with each model's capabilities. */
-  models(opts?: RequestOptions): Promise<ModelsResponse> {
-    return this.json({ method: "GET", path: "/v1/models", opts, retry: true });
-  }
+  /**
+   * Default model, image model, allow-list, aliases and the catalog: each model's provider
+   * (OpenRouter or a self-hosted endpoint) and what it supports. Call it, or `models.list()`.
+   */
+  readonly models: ModelsApi = Object.assign(
+    (opts?: RequestOptions): Promise<ModelsResponse> =>
+      this.json({ method: "GET", path: "/v1/models", opts, retry: true }),
+    {
+      list: (opts?: RequestOptions): Promise<ModelsResponse> =>
+        this.json({ method: "GET", path: "/v1/models", opts, retry: true }),
+    },
+  );
 
   /** One model completion, no agent loop. Image-output models return `images`. */
   chat(body: ChatRequest, opts?: RequestOptions): Promise<ChatResponse> {
@@ -299,6 +389,15 @@ export class AIGateway {
      */
     generate: (body: ImageRequest, opts?: RequestOptions): Promise<ImageResponse> =>
       this.json({ method: "POST", path: "/v1/images", body, opts }),
+    /**
+     * Enlarge 2x or 4x: Real-ESRGAN on the gateway (default), an OpenRouter model, or a plain
+     * resample. Pass `file` or a media `path`. Needs the gateway's `processing` extra. Never retried.
+     */
+    upscale: (body: ImageUpscaleRequest, opts?: RequestOptions): Promise<ImageProcessResponse> =>
+      this.json({ method: "POST", path: "/v1/images/upscale", body, opts }),
+    /** Cut the subject out with a real alpha channel (or get its mask). Never retried. */
+    removeBackground: (body: ImageBackgroundRequest, opts?: RequestOptions): Promise<ImageProcessResponse> =>
+      this.json({ method: "POST", path: "/v1/images/remove-background", body, opts }),
   };
 
   readonly embeddings = {
@@ -314,14 +413,210 @@ export class AIGateway {
     /** Text to speech: a stored audio file (`url`, `path`). Never retried. */
     speech: (body: SpeechRequest, opts?: RequestOptions): Promise<SpeechResponse> =>
       this.json({ method: "POST", path: "/v1/audio/speech", body, opts }),
+    /** Tempo (BPM), key (with Camelot code) and loudness of a track. Retried (nothing stored). */
+    analyze: (body: AudioAnalyzeRequest, opts?: RequestOptions): Promise<AudioAnalysis> =>
+      this.json({ method: "POST", path: "/v1/audio/analyze", body, opts, retry: true }),
+    /** Pitch and tempo (independently), loudness normalize (remaster) and format. Never retried. */
+    transform: (body: AudioTransformRequest, opts?: RequestOptions): Promise<AudioTransformResponse> =>
+      this.json({ method: "POST", path: "/v1/audio/transform", body, opts }),
+    /**
+     * Queue a "stems" job (Demucs: vocals, drums, bass, other). Wait with `jobs.wait(job)`.
+     * Needs the gateway's `stems` extra; without it the job fails with a clear error.
+     */
+    stems: (body: StemsInput & JobOptions, opts?: RequestOptions): Promise<Job<StemsResult>> =>
+      this.queue("stems", body, opts),
   };
+
+  // -- jobs and schedules ----------------------------------------------------------------
+
+  readonly jobs = {
+    /** Job kinds this gateway runs, with each one's input JSON Schema. */
+    kinds: (opts?: RequestOptions): Promise<JobKindList> =>
+      this.json({ method: "GET", path: "/v1/jobs/kinds", opts, retry: true }),
+    /**
+     * Queue a job; answers at once. Poll with `get`/`wait` or pass `webhook_url`. Retried only
+     * with an `idempotency_key` (the same key returns the first job).
+     */
+    create: <K extends JobKind>(body: JobCreate & { kind: K }, opts?: RequestOptions): Promise<Job<JobResultOf<K>>> =>
+      this.json({
+        method: "POST",
+        path: "/v1/jobs",
+        body: { ...body, run_at: iso(body.run_at) },
+        opts,
+        retry: Boolean(body.idempotency_key),
+      }),
+    get: <R = Record<string, unknown>>(id: string, opts?: RequestOptions): Promise<Job<R>> =>
+      this.json({ method: "GET", path: `/v1/jobs/${enc(id)}`, opts, retry: true }),
+    /** Newest first; pass `next_cursor` back as `cursor` for older jobs. */
+    list: (query: JobListQuery = {}, opts?: RequestOptions): Promise<JobList> =>
+      this.json({ method: "GET", path: `/v1/jobs${toQuery(query)}`, opts, retry: true }),
+    /** A queued job stops at once, a running one within seconds; ended jobs come back unchanged. */
+    cancel: <R = Record<string, unknown>>(id: string, opts?: RequestOptions): Promise<Job<R>> =>
+      this.json({ method: "POST", path: `/v1/jobs/${enc(id)}/cancel`, opts, retry: true }),
+    /**
+     * Polls until the job ends and returns it. Throws `AIGatewayJobError` when it failed or was
+     * cancelled (unless `throwOnFailure: false`) or when `timeoutMs` passed (the job keeps running).
+     */
+    wait: <R = Record<string, unknown>>(job: string | Job<R>, wait: WaitOptions = {}): Promise<Job<R>> =>
+      this.waitForJob<R>(typeof job === "string" ? job : job.id, wait),
+  };
+
+  /** Cron schedules that queue a job of `kind` with `input` (e.g. a daily "call" reminder). */
+  readonly schedules = {
+    /** 409 when your app already has a schedule with this name. Never retried. */
+    create: (body: ScheduleCreate, opts?: RequestOptions): Promise<Schedule> =>
+      this.json({ method: "POST", path: "/v1/schedules", body, opts }),
+    list: (query: { client?: string } = {}, opts?: RequestOptions): Promise<ScheduleList> =>
+      this.json({ method: "GET", path: `/v1/schedules${toQuery(query)}`, opts, retry: true }),
+    get: (id: string, opts?: RequestOptions): Promise<Schedule> =>
+      this.json({ method: "GET", path: `/v1/schedules/${enc(id)}`, opts, retry: true }),
+    /** Only the fields sent change; `webhook_url: null` removes it. */
+    update: (id: string, body: ScheduleUpdate, opts?: RequestOptions): Promise<Schedule> =>
+      this.json({ method: "PATCH", path: `/v1/schedules/${enc(id)}`, body, opts, retry: true }),
+    /** Jobs it already queued stay. */
+    delete: (id: string, opts?: RequestOptions): Promise<void> =>
+      this.json({ method: "DELETE", path: `/v1/schedules/${enc(id)}`, opts, retry: true }),
+    /** Queue the schedule's job now; its regular times don't change. Never retried. */
+    run: (id: string, opts?: RequestOptions): Promise<Job> =>
+      this.json({ method: "POST", path: `/v1/schedules/${enc(id)}/run`, opts }),
+  };
+
+  // -- video and music --------------------------------------------------------------------
+
+  readonly video = {
+    /** Video models with what each accepts and OpenRouter's prices, for pickers. */
+    models: (opts?: RequestOptions): Promise<VideoModelsResponse> =>
+      this.json({ method: "GET", path: "/v1/video/models", opts, retry: true }),
+    /**
+     * Queue a "video" job (422 listing what the model doesn't support). Retried only with an
+     * `idempotency_key`. Wait with `jobs.wait(job)` or pass `webhook_url`.
+     */
+    create: (body: VideoRequest, opts?: RequestOptions): Promise<Job<VideoResult>> =>
+      this.json({ method: "POST", path: "/v1/video", body, opts, retry: Boolean(body.idempotency_key) }),
+    /** `create` then `jobs.wait`: returns the videos. Videos take minutes; mind `timeoutMs`. */
+    generate: async (body: VideoRequest, wait: WaitOptions & RequestOptions = {}): Promise<VideoResult> => {
+      const job = await this.video.create(body, wait);
+      return (await this.jobs.wait<VideoResult>(job, wait)).result as VideoResult;
+    },
+  };
+
+  readonly music = {
+    /** One track, synchronously (best for ~30 s clips). Never retried. */
+    generate: (body: MusicRequest, opts?: RequestOptions): Promise<MusicResponse> =>
+      this.json({ method: "POST", path: "/v1/music", body, opts }),
+    /** The same as a "music" job, for full songs that take minutes. */
+    createJob: (body: MusicRequest & JobOptions, opts?: RequestOptions): Promise<Job<MusicResponse>> =>
+      this.queue("music", body, opts),
+  };
+
+  // -- web ----------------------------------------------------------------------------------
+
+  readonly web = {
+    /** One public page reduced to its main content (markdown by default). Retried. */
+    fetch: (body: WebFetchRequest, opts?: RequestOptions): Promise<WebPage> =>
+      this.json({ method: "POST", path: "/v1/web/fetch", body, opts, retry: true }),
+    /** Live web results; with `summarize`, a cited answer too. Never retried (billed). */
+    search: (body: WebSearchRequest, opts?: RequestOptions): Promise<WebSearchResponse> =>
+      this.json({ method: "POST", path: "/v1/web/search", body, opts }),
+    /** Queue a "crawl" job: one site, breadth first; `ingest` adds pages to the knowledge base. */
+    crawl: (body: CrawlInput & JobOptions, opts?: RequestOptions): Promise<Job<CrawlResult>> =>
+      this.queue("crawl", body, opts),
+  };
+
+  // -- phone calls ----------------------------------------------------------------------------
+
+  /** Phone calls through LiveKit SIP. The gateway needs a SIP trunk (docs/phone-calls.md). */
+  readonly calls = {
+    /**
+     * An agent calls a person who opted in (`consent_confirmed: true`) and follows
+     * `instructions`. Pass `idempotencyKey` so a retry never rings twice.
+     */
+    create: (body: CallRequest, opts: CallOptions = {}): Promise<CallCreated> =>
+      this.json({
+        method: "POST",
+        path: "/v1/calls",
+        body,
+        opts,
+        retry: Boolean(opts.idempotencyKey),
+        headers: opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : undefined,
+      }),
+    /** Status, transcript (text turns), noted answers, tool calls and duration. */
+    get: (id: string, opts?: RequestOptions): Promise<PhoneCall> =>
+      this.json({ method: "GET", path: `/v1/calls/${enc(id)}`, opts, retry: true }),
+    /** End a call now (or cancel it before it rings); the transcript so far is kept. */
+    hangup: (id: string, opts?: RequestOptions): Promise<PhoneCall> =>
+      this.json({ method: "POST", path: `/v1/calls/${enc(id)}/hangup`, opts, retry: true }),
+    /**
+     * Polls until the call is over (any status but queued, dialing, in_progress) and returns
+     * it. Outcomes like "busy" or "voicemail" are returned, not thrown; only a timeout throws.
+     */
+    wait: (id: string, wait: Omit<WaitOptions, "onProgress" | "throwOnFailure"> = {}): Promise<PhoneCall> =>
+      this.poll(
+        (signal) => this.calls.get(id, { signal }),
+        (call) => !LIVE_CALL.has(call.status),
+        wait,
+        `call ${id}`,
+      ),
+    /** Admin clients only: route phone numbers to an agent (virtual receptionist). */
+    inboundRoute: (body: InboundRouteRequest, opts?: RequestOptions): Promise<InboundRoute> =>
+      this.json({ method: "POST", path: "/v1/calls/inbound", body, opts }),
+  };
+
+  /** Queues a job of `kind`, lifting job options and attribution out of `body` into the job. */
+  private queue<R>(kind: JobKind, body: object, opts?: RequestOptions): Promise<Job<R>> {
+    const input: Record<string, unknown> = { ...body };
+    const job: Record<string, unknown> = { kind };
+    for (const key of JOB_OPTION_KEYS) {
+      if (input[key] !== undefined) job[key] = input[key];
+      delete input[key];
+    }
+    return this.jobs.create({ ...(job as unknown as JobCreate), kind, input }, opts) as Promise<Job<R>>;
+  }
+
+  private async waitForJob<R>(id: string, wait: WaitOptions): Promise<Job<R>> {
+    const job = await this.poll(
+      (signal) => this.jobs.get<R>(id, { signal }),
+      (j) => {
+        wait.onProgress?.(j as Job);
+        return TERMINAL_JOB.has(j.status);
+      },
+      wait,
+      `job ${id}`,
+    );
+    if (job.status !== "succeeded" && wait.throwOnFailure !== false) {
+      const reason = job.status === "cancelled" ? "cancelled" : "failed";
+      throw new AIGatewayJobError(`AI Gateway job ${id} ${job.status}: ${job.error ?? "no reason given"}`, reason, job);
+    }
+    return job;
+  }
+
+  private async poll<T>(
+    fetchOnce: (signal?: AbortSignal) => Promise<T>,
+    isDone: (value: T) => boolean,
+    wait: Omit<WaitOptions, "onProgress" | "throwOnFailure">,
+    label: string,
+  ): Promise<T> {
+    const timeoutMs = wait.timeoutMs ?? 900_000;
+    const maxInterval = Math.max(1, wait.maxIntervalMs ?? 10_000);
+    let interval = Math.max(1, wait.intervalMs ?? 2_000);
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const value = await fetchOnce(wait.signal);
+      if (isDone(value)) return value;
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        throw new AIGatewayJobError(`AI Gateway: gave up waiting for ${label} after ${timeoutMs} ms`, "timeout", value);
+      }
+      await abortableSleep(Math.min(interval, left), wait.signal);
+      interval = Math.min(maxInterval, interval * 1.5);
+    }
+  }
 
   // -- usage ----------------------------------------------------------------------------
 
   readonly usage = {
     /** Requests, tokens and cost for your app, grouped by day, user, org, model, kind or tag. */
     report: (query: UsageQuery = {}, opts?: RequestOptions): Promise<UsageReport> => {
-      const iso = (v: string | Date | undefined) => (v instanceof Date ? v.toISOString() : v);
       const params = { ...query, since: iso(query.since), until: iso(query.until) };
       return this.json({ method: "GET", path: `/v1/usage${toQuery(params)}`, opts, retry: true });
     },
@@ -419,6 +714,7 @@ export class AIGateway {
       "X-AI-Gateway-SDK": `typescript/${SDK_VERSION}`,
       ...(isForm || call.body === undefined ? {} : { "Content-Type": "application/json" }),
       ...(call.accept ? { Accept: call.accept } : {}),
+      ...call.headers,
       ...(this.options.lifeDailyToken ? { "X-Life-Daily-Token": this.options.lifeDailyToken } : {}),
     };
   }
@@ -538,6 +834,25 @@ function retryAfter(res: Response): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
   return Number.isFinite(seconds) ? Math.min(seconds * 1000, 30_000) : undefined;
+}
+
+function iso(value: string | Date | undefined): string | undefined {
+  return value instanceof Date ? value.toISOString() : value;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function sleep(ms: number): Promise<void> {

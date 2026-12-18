@@ -1,8 +1,10 @@
 # @lifedaily/ai-gateway
 
 TypeScript SDK for the LifeDaily AI Gateway: models, chat (tools, JSON output, web search), deep
-agents (threads, tools, images), images, embeddings, transcription and speech, voice calls, the
-knowledge base (RAG), stored files and usage reports. Zero dependencies; runs on Node 20+,
+agents (threads, tools, images), images (generate, upscale, remove background), embeddings,
+audio (transcription, speech, analysis, transforms, stems), video, music, web fetch/search/crawl,
+voice and phone calls, background jobs, schedules and webhooks, the knowledge base (RAG), stored
+files and usage reports. Zero dependencies; runs on Node 20+,
 Deno, Bun, Supabase Edge Functions, Cloudflare Workers and Vercel.
 
 **Server-side only.** The API key is a secret. Use the SDK in your server (an API route, an Edge
@@ -15,7 +17,7 @@ From GitHub (pnpm builds it on install):
 
 ```jsonc
 // package.json of the server package (e.g. lcs/worker)
-"dependencies": { "@lifedaily/ai-gateway": "github:kioas332/lifedaily-ai-gateway-sdk#main" }
+"dependencies": { "@lifedaily/ai-gateway": "github:kioas332/lifedaily-ai-gateway-sdk#v0.4.1" }
 ```
 
 For work on the SDK itself, point at a checkout instead (`file:../../ai-gateway/sdk/typescript`)
@@ -194,6 +196,11 @@ const { images } = await gateway.images.generate({
   user_id: member.id, tags: ["cover"],
 });
 images[0].url;    // signed link (expires); images[0].path -> gateway.fileUrl(path)
+
+// Processing on the gateway (needs its `processing` extra): pass a `file` or a media `path`.
+const big = await gateway.images.upscale({ path: images[0].path!, scale: 4 });          // method: local | model | resample
+const cut = await gateway.images.removeBackground({ path: images[0].path!, format: "webp" });
+big.image.url; big.image.width;
 ```
 
 ## Embeddings
@@ -216,6 +223,93 @@ const { text } = await gateway.audio.transcribe({
 
 const speech = await gateway.audio.speech({ text: "Your week is planned." });   // voice, model, language optional
 speech.url; speech.duration_seconds;   // stored audio file (signed link + path)
+
+// Processing (gateway `processing` extra + ffmpeg): a `file` or a media `path`.
+const a = await gateway.audio.analyze({ path: track.path });   // bpm, key_label, camelot, loudness_lufs
+const master = await gateway.audio.transform({ path: track.path, pitch_semitones: 2, normalize_lufs: -14, format: "mp3" });
+
+// Stems run as a job (gateway `stems` extra): vocals, drums, bass, other.
+const stems = await gateway.jobs.wait(await gateway.audio.stems({ path: track.path, two_stems: "vocals" }));
+stems.result!.stems;   // [{ name: "vocals", url, path }, { name: "no_vocals", ... }]
+```
+
+## Jobs, schedules and webhooks
+
+Long work runs as a job: `create` answers at once with an id; poll it or get a webhook. Full
+guide (webhook verification in Deno, idempotency, cancel): `docs/jobs.md` in the gateway repo.
+
+```ts
+const job = await gateway.jobs.create({
+  kind: "crawl",                            // video, music, stems, crawl, call; gateway.jobs.kinds()
+  input: { url: "https://example.com", max_pages: 5 },
+  idempotency_key: `crawl:${siteId}`,       // same key -> same job; also makes the create retry-safe
+  webhook_url: "https://<project>.supabase.co/functions/v1/gateway-webhook",   // optional
+});
+const done = await gateway.jobs.wait(job, {
+  timeoutMs: 120_000,                       // throws AIGatewayJobError (reason "timeout"); the job keeps running
+  onProgress: (j) => console.log(j.progress, j.progress_message),
+});                                         // throws AIGatewayJobError on failed/cancelled (throwOnFailure: false to get it back)
+done.result;                                // typed per kind: CrawlResult here
+await gateway.jobs.cancel(job.id);
+await gateway.jobs.list({ status: "running", limit: 20 });   // newest first; next_cursor -> cursor
+
+await gateway.schedules.create({ name: "monday-digest", cron: "0 9 * * 1", timezone: "Europe/Lisbon",
+  kind: "crawl", input: { url: "https://example.com/blog", max_pages: 10, ingest: true } });
+// schedules.list / get / update(id, { enabled: false }) / delete / run(id)
+
+// Webhook receiver: verify the raw body before trusting it.
+import { verifyWebhook, type JobWebhookEvent } from "@lifedaily/ai-gateway";
+const raw = await req.text();
+if (!(await verifyWebhook(raw, req.headers.get("x-ai-gateway-signature"), secret))) return new Response(null, { status: 401 });
+const event = JSON.parse(raw) as JobWebhookEvent;   // { id, kind, status, result | error }
+```
+
+## Video and music
+
+```ts
+const { models } = await gateway.video.models();       // resolutions, durations, tasks, prices per model
+const job = await gateway.video.create({ prompt: "A paper boat on a rainy street", duration: 5,
+  first_frame: { path: images[0].path! }, idempotency_key: `video:${draftId}` });   // -> Job<VideoResult>
+const { videos } = await gateway.video.generate({ prompt: "..." }, { timeoutMs: 900_000 });   // create + wait
+
+const clip = await gateway.music.generate({ prompt: "Warm lofi, 80 bpm", instrumental: true });   // sync, ~30 s
+const song = await gateway.music.createJob({ prompt: "Indie pop", lyrics: "[Verse] ...", webhook_url });   // full songs
+```
+
+`MediaInput` (frames, references, audio) is exactly one of `path` (your media bucket), `file`
+(inline) or `url` (public https).
+
+## Web
+
+```ts
+const page = await gateway.web.fetch({ url: "https://example.com/post", format: "markdown" });
+const found = await gateway.web.search({ query: "EU AI Act timeline", recency_days: 30, summarize: true });
+const crawl = await gateway.web.crawl({ url: "https://docs.example.com", max_pages: 20, ingest: true });   // a job
+```
+
+## Phone calls
+
+Needs a SIP trunk on the gateway (see `docs/phone-calls.md`). Only call people who opted in.
+
+```ts
+const { id } = await gateway.calls.create(
+  { to: "+14155550123", instructions: "Ask the three onboarding questions...", consent_confirmed: true,
+    recipient_timezone: "America/Los_Angeles", webhook_url },
+  { idempotencyKey: `onboard:${userId}` },   // a retry never rings twice
+);
+const call = await gateway.calls.wait(id);    // or calls.get(id); outcomes like "voicemail" are returned
+call.result?.transcript; call.result?.answers;
+await gateway.calls.hangup(id);
+```
+
+Scheduled spoken reminders: `schedules.create({ kind: "call", input: <CallRequest>, cron, timezone })`.
+
+## Models
+
+```ts
+const catalog = await gateway.models.list();   // or gateway.models()
+catalog.aliases;                                // { "default-bot": "ollama/llama3.2" }: send the alias as `model`
+catalog.models[0];   // { id, provider: "openrouter" | <self-hosted name>, supports_tools, supports_json_schema, supports_vision, supports_web_search }
 ```
 
 ## Usage
@@ -276,8 +370,11 @@ their own after 10 minutes.
 
 Every failure throws `AIGatewayError` with `status` (0 = unreachable), `body`, `isAuthError`,
 `isRetryable`, `isBudgetExceeded` and `retryAfter` (seconds). Reads, deletes, knowledge searches,
-embeddings, usage reports and voice tokens are retried (2 times by default, `maxRetries`); agent
-runs, chats, images, audio and uploads never are, so nothing runs (or bills) twice.
+embeddings, usage reports, voice tokens, `web.fetch`, `audio.analyze`, job cancels and schedule
+updates are retried (2 times by default, `maxRetries`); agent runs, chats, images, audio, music,
+`web.search` and uploads never are, so nothing runs (or bills) twice. Creating a job, video or
+phone call is retried only with an idempotency key. Waiting helpers throw `AIGatewayJobError`
+(`reason`: failed, cancelled, timeout; `job`: the last state seen).
 
 A 429 with `isBudgetExceeded` means your app spent its daily AI budget; it lasts until midnight
 UTC and is never retried. Show a "back tomorrow" state. Other 429s are ordinary rate limits.

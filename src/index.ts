@@ -11,6 +11,9 @@ export {
   SDK_VERSION,
   toolResult,
   type AIGatewayOptions,
+  type CallOptions,
+  type ModelsApi,
+  type WaitOptions,
   type ChatJsonRequest,
   type ChatJsonResult,
   type RequestOptions,
@@ -19,6 +22,13 @@ export {
   type ToolHandler,
   type ToolStep,
 } from "./client.js";
-export { AIGatewayError, AIGatewayStreamError, type AIGatewayErrorOptions, type PrivacyReason } from "./errors.js";
+export {
+  AIGatewayError,
+  AIGatewayJobError,
+  AIGatewayStreamError,
+  type AIGatewayErrorOptions,
+  type PrivacyReason,
+} from "./errors.js";
 export { collect, filePart, toBase64 } from "./files.js";
+export { signWebhook, verifyWebhook, WEBHOOK_SIGNATURE_HEADER } from "./webhooks.js";
 export type * from "./types.js";

@@ -1,11 +1,16 @@
-import { AIGatewayError, toError } from "./errors.js";
+import { AIGatewayError, AIGatewayJobError, toError } from "./errors.js";
 import { parseSse } from "./sse.js";
-export const SDK_VERSION = "0.3.1";
+export const SDK_VERSION = "0.4.1";
+const TERMINAL_JOB = new Set(["succeeded", "failed", "cancelled"]);
+const LIVE_CALL = new Set(["queued", "dialing", "in_progress"]);
+const JOB_OPTION_KEYS = ["org_id", "user_id", "tags", "webhook_url", "run_at", "idempotency_key"];
 const enc = encodeURIComponent;
 /**
  * Client for the LifeDaily AI Gateway: models, chat (tools, JSON output, web search), deep
- * agents (with threads, tools and images), images, embeddings, audio, voice calls, the
- * knowledge base, stored files and usage reports.
+ * agents (with threads, tools and images), images (generation, upscale, background removal),
+ * embeddings, audio (speech, transcription, analysis, transforms, stems), video, music, web
+ * fetch/search/crawl, voice and phone calls, background jobs and schedules, the knowledge
+ * base, stored files and usage reports.
  *
  * Zero dependencies (global fetch): Node 20+, Deno, Bun, Supabase Edge Functions, Cloudflare
  * Workers, Vercel. Server-side only: the API key is a secret.
@@ -41,10 +46,13 @@ export class AIGateway {
     health(opts) {
         return this.json({ method: "GET", path: "/health", opts, retry: true });
     }
-    /** Default model, image model, allow-list and the catalog with each model's capabilities. */
-    models(opts) {
-        return this.json({ method: "GET", path: "/v1/models", opts, retry: true });
-    }
+    /**
+     * Default model, image model, allow-list, aliases and the catalog: each model's provider
+     * (OpenRouter or a self-hosted endpoint) and what it supports. Call it, or `models.list()`.
+     */
+    models = Object.assign((opts) => this.json({ method: "GET", path: "/v1/models", opts, retry: true }), {
+        list: (opts) => this.json({ method: "GET", path: "/v1/models", opts, retry: true }),
+    });
     /** One model completion, no agent loop. Image-output models return `images`. */
     chat(body, opts) {
         return this.json({ method: "POST", path: "/v1/chat", body, opts });
@@ -142,6 +150,13 @@ export class AIGateway {
          * bucket: `url` is a signed link, `path` gets a fresh one with `fileUrl()`. Never retried.
          */
         generate: (body, opts) => this.json({ method: "POST", path: "/v1/images", body, opts }),
+        /**
+         * Enlarge 2x or 4x: Real-ESRGAN on the gateway (default), an OpenRouter model, or a plain
+         * resample. Pass `file` or a media `path`. Needs the gateway's `processing` extra. Never retried.
+         */
+        upscale: (body, opts) => this.json({ method: "POST", path: "/v1/images/upscale", body, opts }),
+        /** Cut the subject out with a real alpha channel (or get its mask). Never retried. */
+        removeBackground: (body, opts) => this.json({ method: "POST", path: "/v1/images/remove-background", body, opts }),
     };
     embeddings = {
         /** Embedding vectors for one text or up to 256, in order. Retried (no side effect). */
@@ -152,12 +167,155 @@ export class AIGateway {
         transcribe: (body, opts) => this.json({ method: "POST", path: "/v1/audio/transcriptions", body, opts }),
         /** Text to speech: a stored audio file (`url`, `path`). Never retried. */
         speech: (body, opts) => this.json({ method: "POST", path: "/v1/audio/speech", body, opts }),
+        /** Tempo (BPM), key (with Camelot code) and loudness of a track. Retried (nothing stored). */
+        analyze: (body, opts) => this.json({ method: "POST", path: "/v1/audio/analyze", body, opts, retry: true }),
+        /** Pitch and tempo (independently), loudness normalize (remaster) and format. Never retried. */
+        transform: (body, opts) => this.json({ method: "POST", path: "/v1/audio/transform", body, opts }),
+        /**
+         * Queue a "stems" job (Demucs: vocals, drums, bass, other). Wait with `jobs.wait(job)`.
+         * Needs the gateway's `stems` extra; without it the job fails with a clear error.
+         */
+        stems: (body, opts) => this.queue("stems", body, opts),
     };
+    // -- jobs and schedules ----------------------------------------------------------------
+    jobs = {
+        /** Job kinds this gateway runs, with each one's input JSON Schema. */
+        kinds: (opts) => this.json({ method: "GET", path: "/v1/jobs/kinds", opts, retry: true }),
+        /**
+         * Queue a job; answers at once. Poll with `get`/`wait` or pass `webhook_url`. Retried only
+         * with an `idempotency_key` (the same key returns the first job).
+         */
+        create: (body, opts) => this.json({
+            method: "POST",
+            path: "/v1/jobs",
+            body: { ...body, run_at: iso(body.run_at) },
+            opts,
+            retry: Boolean(body.idempotency_key),
+        }),
+        get: (id, opts) => this.json({ method: "GET", path: `/v1/jobs/${enc(id)}`, opts, retry: true }),
+        /** Newest first; pass `next_cursor` back as `cursor` for older jobs. */
+        list: (query = {}, opts) => this.json({ method: "GET", path: `/v1/jobs${toQuery(query)}`, opts, retry: true }),
+        /** A queued job stops at once, a running one within seconds; ended jobs come back unchanged. */
+        cancel: (id, opts) => this.json({ method: "POST", path: `/v1/jobs/${enc(id)}/cancel`, opts, retry: true }),
+        /**
+         * Polls until the job ends and returns it. Throws `AIGatewayJobError` when it failed or was
+         * cancelled (unless `throwOnFailure: false`) or when `timeoutMs` passed (the job keeps running).
+         */
+        wait: (job, wait = {}) => this.waitForJob(typeof job === "string" ? job : job.id, wait),
+    };
+    /** Cron schedules that queue a job of `kind` with `input` (e.g. a daily "call" reminder). */
+    schedules = {
+        /** 409 when your app already has a schedule with this name. Never retried. */
+        create: (body, opts) => this.json({ method: "POST", path: "/v1/schedules", body, opts }),
+        list: (query = {}, opts) => this.json({ method: "GET", path: `/v1/schedules${toQuery(query)}`, opts, retry: true }),
+        get: (id, opts) => this.json({ method: "GET", path: `/v1/schedules/${enc(id)}`, opts, retry: true }),
+        /** Only the fields sent change; `webhook_url: null` removes it. */
+        update: (id, body, opts) => this.json({ method: "PATCH", path: `/v1/schedules/${enc(id)}`, body, opts, retry: true }),
+        /** Jobs it already queued stay. */
+        delete: (id, opts) => this.json({ method: "DELETE", path: `/v1/schedules/${enc(id)}`, opts, retry: true }),
+        /** Queue the schedule's job now; its regular times don't change. Never retried. */
+        run: (id, opts) => this.json({ method: "POST", path: `/v1/schedules/${enc(id)}/run`, opts }),
+    };
+    // -- video and music --------------------------------------------------------------------
+    video = {
+        /** Video models with what each accepts and OpenRouter's prices, for pickers. */
+        models: (opts) => this.json({ method: "GET", path: "/v1/video/models", opts, retry: true }),
+        /**
+         * Queue a "video" job (422 listing what the model doesn't support). Retried only with an
+         * `idempotency_key`. Wait with `jobs.wait(job)` or pass `webhook_url`.
+         */
+        create: (body, opts) => this.json({ method: "POST", path: "/v1/video", body, opts, retry: Boolean(body.idempotency_key) }),
+        /** `create` then `jobs.wait`: returns the videos. Videos take minutes; mind `timeoutMs`. */
+        generate: async (body, wait = {}) => {
+            const job = await this.video.create(body, wait);
+            return (await this.jobs.wait(job, wait)).result;
+        },
+    };
+    music = {
+        /** One track, synchronously (best for ~30 s clips). Never retried. */
+        generate: (body, opts) => this.json({ method: "POST", path: "/v1/music", body, opts }),
+        /** The same as a "music" job, for full songs that take minutes. */
+        createJob: (body, opts) => this.queue("music", body, opts),
+    };
+    // -- web ----------------------------------------------------------------------------------
+    web = {
+        /** One public page reduced to its main content (markdown by default). Retried. */
+        fetch: (body, opts) => this.json({ method: "POST", path: "/v1/web/fetch", body, opts, retry: true }),
+        /** Live web results; with `summarize`, a cited answer too. Never retried (billed). */
+        search: (body, opts) => this.json({ method: "POST", path: "/v1/web/search", body, opts }),
+        /** Queue a "crawl" job: one site, breadth first; `ingest` adds pages to the knowledge base. */
+        crawl: (body, opts) => this.queue("crawl", body, opts),
+    };
+    // -- phone calls ----------------------------------------------------------------------------
+    /** Phone calls through LiveKit SIP. The gateway needs a SIP trunk (docs/phone-calls.md). */
+    calls = {
+        /**
+         * An agent calls a person who opted in (`consent_confirmed: true`) and follows
+         * `instructions`. Pass `idempotencyKey` so a retry never rings twice.
+         */
+        create: (body, opts = {}) => this.json({
+            method: "POST",
+            path: "/v1/calls",
+            body,
+            opts,
+            retry: Boolean(opts.idempotencyKey),
+            headers: opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : undefined,
+        }),
+        /** Status, transcript (text turns), noted answers, tool calls and duration. */
+        get: (id, opts) => this.json({ method: "GET", path: `/v1/calls/${enc(id)}`, opts, retry: true }),
+        /** End a call now (or cancel it before it rings); the transcript so far is kept. */
+        hangup: (id, opts) => this.json({ method: "POST", path: `/v1/calls/${enc(id)}/hangup`, opts, retry: true }),
+        /**
+         * Polls until the call is over (any status but queued, dialing, in_progress) and returns
+         * it. Outcomes like "busy" or "voicemail" are returned, not thrown; only a timeout throws.
+         */
+        wait: (id, wait = {}) => this.poll((signal) => this.calls.get(id, { signal }), (call) => !LIVE_CALL.has(call.status), wait, `call ${id}`),
+        /** Admin clients only: route phone numbers to an agent (virtual receptionist). */
+        inboundRoute: (body, opts) => this.json({ method: "POST", path: "/v1/calls/inbound", body, opts }),
+    };
+    /** Queues a job of `kind`, lifting job options and attribution out of `body` into the job. */
+    queue(kind, body, opts) {
+        const input = { ...body };
+        const job = { kind };
+        for (const key of JOB_OPTION_KEYS) {
+            if (input[key] !== undefined)
+                job[key] = input[key];
+            delete input[key];
+        }
+        return this.jobs.create({ ...job, kind, input }, opts);
+    }
+    async waitForJob(id, wait) {
+        const job = await this.poll((signal) => this.jobs.get(id, { signal }), (j) => {
+            wait.onProgress?.(j);
+            return TERMINAL_JOB.has(j.status);
+        }, wait, `job ${id}`);
+        if (job.status !== "succeeded" && wait.throwOnFailure !== false) {
+            const reason = job.status === "cancelled" ? "cancelled" : "failed";
+            throw new AIGatewayJobError(`AI Gateway job ${id} ${job.status}: ${job.error ?? "no reason given"}`, reason, job);
+        }
+        return job;
+    }
+    async poll(fetchOnce, isDone, wait, label) {
+        const timeoutMs = wait.timeoutMs ?? 900_000;
+        const maxInterval = Math.max(1, wait.maxIntervalMs ?? 10_000);
+        let interval = Math.max(1, wait.intervalMs ?? 2_000);
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+            const value = await fetchOnce(wait.signal);
+            if (isDone(value))
+                return value;
+            const left = deadline - Date.now();
+            if (left <= 0) {
+                throw new AIGatewayJobError(`AI Gateway: gave up waiting for ${label} after ${timeoutMs} ms`, "timeout", value);
+            }
+            await abortableSleep(Math.min(interval, left), wait.signal);
+            interval = Math.min(maxInterval, interval * 1.5);
+        }
+    }
     // -- usage ----------------------------------------------------------------------------
     usage = {
         /** Requests, tokens and cost for your app, grouped by day, user, org, model, kind or tag. */
         report: (query = {}, opts) => {
-            const iso = (v) => (v instanceof Date ? v.toISOString() : v);
             const params = { ...query, since: iso(query.since), until: iso(query.until) };
             return this.json({ method: "GET", path: `/v1/usage${toQuery(params)}`, opts, retry: true });
         },
@@ -238,6 +396,7 @@ export class AIGateway {
             "X-AI-Gateway-SDK": `typescript/${SDK_VERSION}`,
             ...(isForm || call.body === undefined ? {} : { "Content-Type": "application/json" }),
             ...(call.accept ? { Accept: call.accept } : {}),
+            ...call.headers,
             ...(this.options.lifeDailyToken ? { "X-Life-Daily-Token": this.options.lifeDailyToken } : {}),
         };
     }
@@ -358,6 +517,24 @@ function retryAfter(res) {
         return undefined;
     const seconds = Number(value);
     return Number.isFinite(seconds) ? Math.min(seconds * 1000, 30_000) : undefined;
+}
+function iso(value) {
+    return value instanceof Date ? value.toISOString() : value;
+}
+function abortableSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted)
+            return reject(signal.reason);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener("abort", onAbort, { once: true });
+    });
 }
 function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));

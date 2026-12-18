@@ -2,6 +2,14 @@
 // one knowledge document (deleted afterwards), a voice token (no call is placed), one
 // embedding and one short spoken sentence. Images cost ~7 cents: only with SMOKE_IMAGES=1.
 //   AI_GATEWAY_URL=http://localhost:8000 AI_GATEWAY_API_KEY=... pnpm smoke
+//
+// Optional steps, all off by default (each needs the gateway feature it names):
+//   SMOKE_JOBS=1        job kinds, a 1-page crawl job (waited for), a disabled schedule (deleted)
+//   SMOKE_WEB=1         web.fetch of example.com (free) and web.search (a model call, cents)
+//   SMOKE_PROCESSING=1  audio.analyze of the spoken sentence (needs `--extra processing` + ffmpeg)
+//   SMOKE_MUSIC=1       one ~30 s clip (paid)
+//   SMOKE_VIDEO=1       one short video, waited for (paid: dollars, minutes)
+//   SMOKE_CALL_TO=+1... rings that number (it must be yours and opted in; needs a SIP trunk)
 import { AIGateway, collect, filePart } from "../dist/index.js";
 
 const MODEL = "google/gemini-3.8-flash";
@@ -95,6 +103,60 @@ step("speech", speech instanceof Error ? `skipped (${speech.message})` : `${spee
 if (process.env.SMOKE_IMAGES === "1") {
   const img = await gw.images.generate({ prompt: "A small red circle on white", aspect_ratio: "1:1", tags: ["smoke"] });
   step("image", img.images[0]?.path ?? img.images[0]?.url.slice(0, 40));
+}
+
+const on = (flag) => process.env[flag] === "1";
+const skip = (e) => `skipped (${e.message})`;
+
+if (on("SMOKE_JOBS")) {
+  const kinds = await gw.jobs.kinds();
+  step("job kinds", kinds.kinds.map((k) => k.kind).join(", "));
+  const crawl = await gw.web.crawl({ url: "https://example.com", max_pages: 1, max_depth: 0, tags: ["smoke"] });
+  const crawled = await gw.jobs.wait(crawl, { timeoutMs: 120_000 }).catch((e) => e);
+  step("crawl job", crawled instanceof Error ? skip(crawled) : `${crawled.result.pages.length} page(s)`);
+  const schedule = await gw.schedules
+    .create({ name: `smoke-${Date.now()}`, cron: "0 9 * * 1", kind: "crawl", input: { url: "https://example.com", max_pages: 1 }, enabled: false })
+    .catch((e) => e);
+  if (schedule instanceof Error) step("schedule", skip(schedule));
+  else {
+    await gw.schedules.delete(schedule.id);
+    step("schedule", "created disabled and deleted");
+  }
+}
+
+if (on("SMOKE_WEB")) {
+  const page = await gw.web.fetch({ url: "https://example.com", max_chars: 500 }).catch((e) => e);
+  step("web fetch", page instanceof Error ? skip(page) : page.title);
+  const found = await gw.web.search({ query: "LiveKit SIP", max_results: 2, tags: ["smoke"] }).catch((e) => e);
+  step("web search", found instanceof Error ? skip(found) : `${found.results.length} results`);
+}
+
+if (on("SMOKE_PROCESSING") && !(speech instanceof Error) && speech.path) {
+  const analysis = await gw.audio.analyze({ path: speech.path, tags: ["smoke"] }).catch((e) => e);
+  step("audio analyze", analysis instanceof Error ? skip(analysis) : `${analysis.loudness_lufs} LUFS`);
+}
+
+if (on("SMOKE_MUSIC")) {
+  const track = await gw.music.generate({ prompt: "Ten seconds of calm piano", instrumental: true, tags: ["smoke"] }).catch((e) => e);
+  step("music", track instanceof Error ? skip(track) : track.tracks[0]?.path);
+}
+
+if (on("SMOKE_VIDEO")) {
+  const video = await gw.video
+    .generate({ prompt: "A red ball rolling on a white table", duration: 4, tags: ["smoke"] }, { timeoutMs: 600_000 })
+    .catch((e) => e);
+  step("video", video instanceof Error ? skip(video) : video.videos[0]?.path);
+}
+
+if (process.env.SMOKE_CALL_TO) {
+  const call = await gw.calls
+    .create(
+      { to: process.env.SMOKE_CALL_TO, instructions: "Say this is a gateway test call, then hang up.", max_duration_seconds: 60, consent_confirmed: true },
+      { idempotencyKey: `smoke-${Date.now()}` },
+    )
+    .catch((e) => e);
+  const ended = call instanceof Error ? call : await gw.calls.wait(call.id, { timeoutMs: 180_000 }).catch((e) => e);
+  step("phone call", ended instanceof Error ? skip(ended) : ended.status);
 }
 
 const report = await gw.usage.report({ group_by: "kind" }).catch((e) => e);

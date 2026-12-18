@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.1
+
+- Usage: `Usage.cost_estimated` (true when the gateway estimated the cost from published
+  prices; OpenRouter reports 0 for a video run on your own provider key) and
+  `UsageRow.estimated_cost` (the estimated part of a usage report row's cost).
+
+## 0.4.0
+
+- Jobs: `jobs.create`, `get`, `list`, `cancel`, `kinds`, and `jobs.wait(idOrJob, { intervalMs,
+  maxIntervalMs, timeoutMs, signal, onProgress, throwOnFailure })`, which polls with backoff and
+  throws `AIGatewayJobError` (`reason` failed / cancelled / timeout, `job`) unless asked not to.
+  `Job<R>` results are typed per kind (`JobResults`: video, music, stems, crawl, call). Creates
+  are retried only with an `idempotency_key`; `run_at` takes a Date.
+- Schedules: `schedules.create`, `list`, `get`, `update` (PATCH), `delete`, `run`.
+- Webhooks: `verifyWebhook(rawBody, signatureHeader, secret)` (HMAC-SHA256, Web Crypto,
+  constant-time) and `signWebhook()` for tests; `JobWebhookEvent`, `WEBHOOK_SIGNATURE_HEADER`.
+- Video: `video.models()`, `video.create()` (a job), `video.generate()` (create + wait).
+- Music: `music.generate()` (sync), `music.createJob()`.
+- Processing: `images.upscale`, `images.removeBackground`, `audio.analyze` (retried),
+  `audio.transform`, `audio.stems` (a "stems" job).
+- Web: `web.fetch` (retried), `web.search`, `web.crawl` (a "crawl" job).
+- Phone calls: `calls.create(body, { idempotencyKey })` (sends `Idempotency-Key`, retried only
+  with it), `calls.get`, `calls.hangup`, `calls.wait`, `calls.inboundRoute` (admin).
+- Models: `models.list()` (same as `models()`, which still works); `ModelInfo` gains `provider`,
+  `supports_tools`, `supports_json_schema`, `supports_vision`, `supports_web_search`;
+  `ModelsResponse.aliases`. `UsageKind` adds video, music, processing, web, call, job.
+- Smoke: optional steps `SMOKE_JOBS`, `SMOKE_WEB`, `SMOKE_PROCESSING`, `SMOKE_MUSIC`,
+  `SMOKE_VIDEO`, `SMOKE_CALL_TO`, all off by default.
+
 ## 0.3.1
 
 - `account.history()`, `account.deleteHistory()`, `account.deleteData()` (`/v1/account/*`): a
